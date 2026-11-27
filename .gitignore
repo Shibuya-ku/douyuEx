@@ -9,4 +9,5 @@ automation/chrome-profile/
 automation/logs/
 automation/state/
 automation/runtime.local.json
+automation/runtime/
 automation/config.test.json
