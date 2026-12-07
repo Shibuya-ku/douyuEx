@@ -16,8 +16,8 @@ const DEFAULT_CONFIG = {
 };
 // The reward threshold is 10 minutes. Keep a two-minute margin so the
 // service has time to register the accumulated playback.
-const VIDEO_WATCH_SECONDS = 12 * 60;
-const VIDEO_AUXILIARY_MAX_SECONDS = 20 * 60;
+const VIDEO_WATCH_SECONDS = 25 * 60;
+const VIDEO_AUXILIARY_MAX_SECONDS = 35 * 60;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const resolveRoot = value => path.resolve(ROOT, value);
 const shanghaiDay = (now = new Date()) => new Date(now.getTime() + 8 * 3600000).toISOString().slice(0, 10);
