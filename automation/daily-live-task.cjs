@@ -3,15 +3,21 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { BarrageReceipt } = require("./barrage-receipt.cjs");
+const { acquireRunLock } = require("./run-lock.cjs");
+const { attachWatchDiagnostics, getWatchDiagnostics, watchTaskFailure } = require("./watch-diagnostics.cjs");
 const barrageReceipts = new WeakMap();
 const ROOT = path.resolve(__dirname, "..");
 const DEFAULT_CONFIG = {
   roomIds: ["6657", "12306", "3487376", "3168536"],
-  schedule: "00:30", weightedCheckAt: "00:40", message: "嗯嗯对对",
-  basePerRoom: 1, stayMinutes: 40, browser: "chrome", closeAfter: true,
+  schedule: "20:00", weightedCheckAt: "20:45", message: "嗯嗯对对",
+  basePerRoom: 1, stayMinutes: 45, browser: "chrome", closeAfter: true,
   userDataDir: "./automation/chrome-profile", logDir: "./automation/logs",
   stateDir: "./automation/state",
 };
+// The reward threshold is 10 minutes. Keep a two-minute margin so the
+// service has time to register the accumulated playback.
+const VIDEO_WATCH_SECONDS = 12 * 60;
+const VIDEO_AUXILIARY_MAX_SECONDS = 20 * 60;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const resolveRoot = value => path.resolve(ROOT, value);
 const shanghaiDay = (now = new Date()) => new Date(now.getTime() + 8 * 3600000).toISOString().slice(0, 10);
@@ -19,7 +25,7 @@ const shanghaiDateTime = (now = new Date()) => new Date(now.getTime() + 8 * 3600
 
 function formatChineseLog(entry, now = new Date()) {
   const prefix = `[${shanghaiDateTime(now)}]`;
-  const stepNames = { sign: "一键签到", renew: "续牌", barrage: "弹幕", distribution: "剩余荧光棒分配" };
+  const stepNames = { sign: "一键签到", sign_exit: "退出前兜底签到", watch30: "观看直播30分钟验收", renew: "续牌", barrage: "弹幕", distribution: "剩余荧光棒分配" };
   const stepName = stepNames[entry.step] || entry.step || "流程步骤";
   const room = entry.roomId ? `房间 ${entry.roomId}` : "";
   const error = entry.error ? `，原因：${entry.error}` : "";
@@ -28,18 +34,34 @@ function formatChineseLog(entry, now = new Date()) {
     ? entry.allocation.map(item => `${item.roomId} ${item.amount} 根（${item.multiplier} 倍）`).join("，")
     : "";
   switch (entry.event) {
+    case "stale_lock_recovered":
+      return `${prefix} [提示] 运行锁：原进程 ${entry.previousPid} 已不存在，已自动恢复失效锁。`;
+    case "run_lock_acquired":
+      return `${prefix} [成功] 运行锁：进程 ${entry.pid} 已取得独占运行权限。`;
+    case "run_lock_released":
+      return `${prefix} [成功] 运行锁：已释放。`;
     case "room_probe":
       return `${prefix} [提示] 选房：检查别名 ${entry.alias}，真实房间 ${entry.roomId}，${entry.live ? "实时开播" : "未实时开播"}。`;
+    case "room_open_retry":
+      return `${prefix} [警告] 打开房间 ${entry.alias}：第 ${entry.attempt}/${entry.maxAttempts} 次失败${error}；${entry.delaySeconds} 秒后重试。`;
+    case "room_open_recovered":
+      return `${prefix} [成功] 打开房间 ${entry.alias}：第 ${entry.attempt}/${entry.maxAttempts} 次尝试成功。`;
+    case "room_open_failed":
+      return `${prefix} [失败] 打开房间 ${entry.alias}：已尝试 ${entry.attempt} 次，停止打开${error}。`;
     case "fallback_room":
       return `${prefix} [提示] 选房：候选房间均未实时开播，按规则回退到别名 ${entry.alias}（${entry.roomId}）。`;
     case "extension_warmup_reload":
       return `${prefix} [提示] 浏览器：全量 DouyuEx 尚未及时加载，已刷新页面后继续。`;
     case "run_start":
-      return `${prefix} [进行中] 任务：开始执行，${room}，预计观看 ${entry.deadline || "未记录"} 结束。`;
+      return entry.watchOnly
+        ? `${prefix} [进行中] 任务：开始仅观看，${room}，预计 ${shanghaiDateTime(new Date(entry.deadline))} 结束。`
+        : `${prefix} [进行中] 任务：开始执行，${room}，计划 ${shanghaiDateTime(new Date(entry.distributionAt))} 分配荧光棒，随后兜底签到并结束。`;
     case "step_started":
       return `${prefix} [进行中] ${stepName}：开始。`;
     case "step_completed":
       return `${prefix} [成功] ${stepName}：完成。`;
+    case "sign_exit_wait":
+      return `${prefix} [进行中] 退出前兜底签到：已触发，继续停留 60 秒收集签到和奖励反馈。`;
     case "sign_clicked":
       return `${prefix} [成功] 一键签到：已点击全量脚本入口，等待各签到子任务反馈。`;
     case "renew_plan":
@@ -56,6 +78,10 @@ function formatChineseLog(entry, now = new Date()) {
         : `${prefix} [失败] 弹幕：未收到明确发送确认。`;
     case "watch_started":
       return `${prefix} [进行中] 观看：开始保持直播播放。`;
+    case "watch_task_status":
+      return `${prefix} [提示] 服务端观看任务（${entry.phase}）：${entry.tasks.map(t => `${t.name} ${t.cur}/${t.max}，完成状态 ${t.taskStatus}，领奖状态 ${t.prizeStatus}`).join("；")}；网关心跳发送 ${entry.gateway.sent} 次、回复 ${entry.gateway.received} 次，上次回复 ${entry.gateway.lastAckSeconds ?? "未知"} 秒前，播放字节数 ${entry.gateway.byteCount ?? "未知"}。`;
+    case "watch_task_check_error":
+      return `${prefix} [警告] 服务端观看任务：查询失败${error}。`;
     case "watch_heartbeat": {
       const video = Array.isArray(entry.playback) ? entry.playback.find(item => item.readyState > 0) : null;
       return video && !video.paused && !video.ended
@@ -63,13 +89,17 @@ function formatChineseLog(entry, now = new Date()) {
         : `${prefix} [警告] 观看：未检测到正常播放，剩余约 ${entry.remainingSeconds} 秒。`;
     }
     case "master_notices":
-      return notices ? `${prefix} [成功] 斗鱼任务反馈：${notices}` : `${prefix} [提示] 斗鱼任务反馈：本次没有新增提示。`;
+      return notices ? `${prefix} [提示] 斗鱼任务反馈：${notices}` : `${prefix} [提示] 斗鱼任务反馈：本次没有新增提示。`;
     case "multiplier_probe":
       return `${prefix} [成功] 亲密度倍数：${entry.alias}（${entry.roomId}）读取为 ${entry.multiplier} 倍。`;
     case "allocation":
       return `${prefix} [进行中] 剩余荧光棒分配：共 ${entry.total} 根，计划 ${allocation || "无可分配房间"}。`;
     case "distribution_complete":
       return `${prefix} [成功] 剩余荧光棒分配：共 ${entry.total} 根，全部赠送完成。`;
+    case "distribution_balance":
+      return `${prefix} [提示] 剩余荧光棒分配：${entry.phase === "after_probe" ? "读取倍数后复查" : "初次读取"}可用免费荧光棒 ${entry.total} 根。`;
+    case "distribution_empty":
+      return `${prefix} [提示] 剩余荧光棒分配：背包没有可用免费荧光棒，本次不赠送。`;
     case "distribution_skipped":
       return `${prefix} [失败] 剩余荧光棒分配：已跳过，原因：${entry.reason || "前置步骤未确认成功"}。`;
     case "watch_only":
@@ -78,8 +108,8 @@ function formatChineseLog(entry, now = new Date()) {
       return `${prefix} [失败] ${stepName}：执行失败${error}。`;
     case "stay_complete":
       return entry.failures?.length
-        ? `${prefix} [失败] 观看：已达到计划时长，但失败步骤为 ${entry.failures.join("、")}。`
-        : `${prefix} [成功] 观看：达到计划时长 ${entry.elapsedSeconds} 秒。`;
+        ? `${prefix} [失败] 观看：本次累计 ${entry.elapsedSeconds} 秒，但失败步骤为 ${entry.failures.join("、")}。`
+        : `${prefix} [成功] 观看：本次累计 ${entry.elapsedSeconds} 秒。`;
     case "run_complete":
       return `${prefix} [成功] 任务：全部流程完成。`;
     case "run_error":
@@ -149,10 +179,8 @@ function detectIntimacyMultiplier(text) {
 function allocateSticks(total, rooms) {
   if (!Number.isSafeInteger(total) || total < 0) throw new Error("荧光棒数量无效");
   if (!rooms.length || rooms.some(r => !Number.isFinite(r.multiplier) || r.multiplier < 1)) throw new Error("房间倍数缺失");
-  const boosted = rooms.filter(r => r.multiplier > 1);
-  const targets = boosted.length ? boosted : rooms;
-  const weight = targets.reduce((sum, r) => sum + r.multiplier, 0);
-  const result = targets.map((r, index) => {
+  const weight = rooms.reduce((sum, r) => sum + r.multiplier, 0);
+  const result = rooms.map((r, index) => {
     const exact = total * r.multiplier / weight;
     return { ...r, roomId: String(r.roomId), amount: Math.floor(exact), remainder: exact % 1, index };
   });
@@ -222,29 +250,60 @@ async function assertLoggedIn(page) {
   await page.locator(".UnLogin-icon").waitFor({ state: "hidden", timeout: 20000 });
 }
 
-async function openRoom(context, alias) {
-  const page = await context.newPage();
-  barrageReceipts.set(page, new BarrageReceipt(page));
-  try {
-    await page.goto(`https://www.douyu.com/${alias}`, { waitUntil: "domcontentloaded", timeout: 45000 });
-    await page.waitForFunction(() => [...document.scripts].some(s => /window\.\$ROOM\s*=\s*\{/.test(s.textContent)), { }, { timeout: 30000 });
-    const info = parseRoomInfo(await page.content());
-    return { page, alias, ...info };
-  } catch (error) {
-    await page.close();
-    throw error;
+function isRetryableRoomError(error) {
+  return error?.name === "TimeoutError"
+    || /net::ERR_(CONNECTION_TIMED_OUT|TIMED_OUT|CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_REFUSED|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|NETWORK_CHANGED)\b/.test(error?.message || "")
+    || [408, 502, 503, 504].includes(error?.httpStatus);
+}
+
+async function openRoom(context, alias, logger = () => {}, { wait = sleep } = {}) {
+  const retryDelays = [15000, 30000];
+  const maxAttempts = retryDelays.length + 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let page;
+    try {
+      page = await context.newPage();
+      barrageReceipts.set(page, new BarrageReceipt(page));
+      attachWatchDiagnostics(page);
+      const response = await page.goto(`https://www.douyu.com/${alias}`, { waitUntil: "domcontentloaded", timeout: 45000 });
+      if (response && response.status() >= 400) {
+        const error = new Error(`房间页面 HTTP ${response.status()}`);
+        error.httpStatus = response.status();
+        throw error;
+      }
+      await page.waitForFunction(() => [...document.scripts].some(s => /window\.\$ROOM\s*=\s*\{/.test(s.textContent)), { }, { timeout: 30000 });
+      const info = parseRoomInfo(await page.content());
+      if (attempt > 1) logger({ event: "room_open_recovered", alias, attempt, maxAttempts });
+      return { page, alias, ...info };
+    } catch (error) {
+      // Close the failed tab before waiting; never replay business actions here.
+      if (page && !page.isClosed()) {
+        try { await page.close(); }
+        catch (closeError) {
+          logger({ event: "room_open_failed", alias, attempt, error: `${error.message}；失败页面无法关闭：${closeError.message}` });
+          throw error;
+        }
+      }
+      if (attempt === maxAttempts || !isRetryableRoomError(error) || (context.browser() && !context.browser().isConnected())) {
+        logger({ event: "room_open_failed", alias, attempt, error: error.message });
+        throw error;
+      }
+      const delay = retryDelays[attempt - 1];
+      logger({ event: "room_open_retry", alias, attempt, maxAttempts, delaySeconds: delay / 1000, error: error.message });
+      await wait(delay);
+    }
   }
 }
 
 async function selectFirstLive(context, roomIds, logger) {
   for (const alias of roomIds) {
     // Unknown is an error, not evidence that a room is offline.
-    const room = await openRoom(context, alias);
+    const room = await openRoom(context, alias, logger);
     logger({ event: "room_probe", alias, roomId: room.roomId, status: room.status, live: room.live });
     if (room.live) return room;
     await room.page.close();
   }
-  const room = await openRoom(context, roomIds[0]);
+  const room = await openRoom(context, roomIds[0], logger);
   logger({ event: "fallback_room", alias: room.alias, roomId: room.roomId });
   return room;
 }
@@ -316,7 +375,7 @@ async function renewBadges(page, roomId, logger) {
 }
 
 async function readRoomMultiplier(context, alias, logger) {
-  const room = await openRoom(context, alias);
+  const room = await openRoom(context, alias, logger);
   try {
     await assertLoggedIn(room.page);
     await room.page.locator(".FansMedalPanel-enter").click({ timeout: 45000 });
@@ -339,12 +398,21 @@ async function readRoomMultiplier(context, alias, logger) {
   } finally { await room.page.close(); }
 }
 
-async function distributeWeighted(page, context, config, roomId, logger) {
+async function distributeWeighted(page, context, config, roomId, logger, { readMultiplier = readRoomMultiplier, send = sendGift, wait = sleep } = {}) {
+  const initialGifts = await fetchGiftBalance(page, roomId);
+  logger({ event: "distribution_balance", phase: "initial", total: initialGifts.reduce((n, gift) => n + gift.count, 0) });
+  if (!initialGifts.length) {
+    logger({ event: "distribution_empty" });
+    return;
+  }
   const rooms = [];
-  for (const alias of config.roomIds) rooms.push(await readRoomMultiplier(context, alias, logger));
+  for (const alias of config.roomIds) rooms.push(await readMultiplier(context, alias, logger));
   if (new Set(rooms.map(r => r.roomId)).size !== rooms.length) throw new Error("候选房间别名指向同一房间");
+  // Probing can take time; allocate from the latest confirmed balance.
   const gifts = await fetchGiftBalance(page, roomId);
   const total = gifts.reduce((n, g) => n + g.count, 0);
+  logger({ event: "distribution_balance", phase: "after_probe", total });
+  if (!total) { logger({ event: "distribution_empty" }); return; }
   const allocation = allocateSticks(total, rooms);
   logger({ event: "allocation", total, gifts, allocation });
   // Allocate the whole pool once; different free stick IDs do not skew the room weights.
@@ -353,9 +421,9 @@ async function distributeWeighted(page, context, config, roomId, logger) {
     for (const gift of gifts) {
       const amount = Math.min(left, gift.count);
       if (!amount) continue;
-      await sendGift(page, gift.id, amount, item.roomId, logger);
+      await send(page, gift.id, amount, item.roomId, logger);
       left -= amount; gift.count -= amount;
-      await sleep(400);
+      await wait(400);
     }
   }
   logger({ event: "distribution_complete", total });
@@ -369,7 +437,95 @@ async function waitUntil(target, page, logger) {
     logger({ event: "watch_heartbeat", remainingSeconds: Math.max(0, Math.round((target - Date.now()) / 1000)), playback });
     const notices = await page.evaluate(() => [...new Set((window.__dailyNotices || []).splice(0))]);
     if (notices.length) logger({ event: "master_notices", notices });
+    const monitor = getWatchDiagnostics(page);
+    if (monitor?.roomId) await monitor.check(monitor.roomId, logger);
   }
+}
+
+async function watchVideoReward(context, livePage, { wait = sleep, watchSeconds = VIDEO_WATCH_SECONDS } = {}) {
+  const page = await context.newPage();
+  try {
+    await livePage.bringToFront();
+    await page.goto("https://v.douyu.com/", { waitUntil: "domcontentloaded", timeout: 45000 });
+    await page.locator('a[href*="/show/"]').first().waitFor({ state: "attached", timeout: 15000 });
+    const links = await page.locator('a[href*="/show/"]').evaluateAll(anchors => [...new Set(anchors.map(a => a.href).filter(Boolean))].slice(0, 20));
+    if (!links.length) throw new Error("斗鱼视频首页没有可播放的视频");
+    let watchedSeconds = 0;
+    const visited = new Set();
+    const auxiliaryDeadline = Date.now() + VIDEO_AUXILIARY_MAX_SECONDS * 1000;
+    for (const url of links) {
+      if (watchedSeconds >= watchSeconds || Date.now() >= auxiliaryDeadline) break;
+      if (visited.has(url)) continue;
+      visited.add(url);
+      try {
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
+        await page.waitForFunction(() => {
+          const host = document.querySelector("demand-video");
+          const node = host?.shadowRoot?.querySelector("#__video") || document.querySelector("video");
+          return node && node.readyState >= 2 && Number.isFinite(node.duration);
+        }, {}, { timeout: 15000 });
+        const candidate = await page.evaluate(() => {
+          const host = document.querySelector("demand-video");
+          const node = host?.shadowRoot?.querySelector("#__video") || document.querySelector("video");
+          return { duration: node?.duration || 0, currentTime: node?.currentTime || 0 };
+        });
+        const available = Math.max(0, candidate.duration - candidate.currentTime);
+        if (available < 1) continue;
+        await page.evaluate(() => {
+          const host = document.querySelector("demand-video");
+          const node = host?.shadowRoot?.querySelector("#__video") || document.querySelector("video");
+          if (!node) throw new Error("视频播放器未找到");
+          node.muted = true;
+          const result = node.play();
+          if (result?.catch) result.catch(() => {});
+        });
+        // Keep the live room in the foreground. Chrome continues media
+        // playback in this background tab with the automation launch flags.
+        await livePage.bringToFront();
+        const start = candidate.currentTime;
+        const target = Math.min(watchSeconds - watchedSeconds, available);
+        let segmentWatched = 0;
+        let lastTime = start;
+        const wallDeadline = Math.min(Date.now() + (target + 90) * 1000, auxiliaryDeadline);
+        while (segmentWatched < target && Date.now() < wallDeadline) {
+          await wait(5000);
+          const state = await page.evaluate(() => {
+            const host = document.querySelector("demand-video");
+            const node = host?.shadowRoot?.querySelector("#__video") || document.querySelector("video");
+            if (!node) return null;
+            if (node.paused && !node.ended) { const result = node.play(); if (result?.catch) result.catch(() => {}); }
+            return { currentTime: node.currentTime, ended: node.ended };
+          });
+          if (!state) throw new Error("视频播放器已消失");
+          segmentWatched = Math.min(target, segmentWatched + Math.max(0, state.currentTime - lastTime));
+          lastTime = state.currentTime;
+          if (state.ended) break;
+        }
+        watchedSeconds += segmentWatched;
+      } catch (error) {
+        if (page.isClosed()) throw error;
+      }
+    }
+    if (watchedSeconds < watchSeconds) throw new Error(`首页候选视频在辅助时限内累计可观看时长不足 ${watchSeconds} 秒`);
+  } finally {
+    await livePage.bringToFront().catch(() => {});
+    if (!page.isClosed()) await page.close();
+  }
+}
+
+async function finishWatching({ watchOnly, deadline, page, step, logger }, { wait = waitUntil, sign = clickSign } = {}) {
+  if (watchOnly) {
+    await wait(deadline, page, logger);
+    return;
+  }
+  // The normal run has already stayed until the scheduled distribution time.
+  // Start the closing sign-in as soon as distribution finishes, then allow its
+  // asynchronous master tasks one minute to produce feedback before closing.
+  await step("sign_exit", async () => {
+    await sign(page, logger);
+    logger({ event: "sign_exit_wait" });
+    await wait(Date.now() + 60000, page, logger);
+  });
 }
 
 async function run(config, options = {}) {
@@ -386,11 +542,9 @@ async function run(config, options = {}) {
     fs.appendFileSync(dailyLogFile, formatChineseLog(entry, loggedAt) + "\n", "utf8");
   };
   let context;
-  const lockPath = path.join(stateDir, "run.lock");
-  let locked = false;
+  let releaseLock;
   try {
-    const lock = fs.openSync(lockPath, "wx");
-    fs.writeFileSync(lock, String(process.pid)); fs.closeSync(lock); locked = true;
+    releaseLock = await acquireRunLock(stateDir, logger);
     const { chromium } = require(options.playwrightModule || process.env.PLAYWRIGHT_MODULE || "playwright");
     context = await chromium.launchPersistentContext(resolveRoot(c.userDataDir), {
       headless: false,
@@ -414,7 +568,7 @@ async function run(config, options = {}) {
     const started = Date.now();
     const deadline = started + c.stayMinutes * 60000;
     const distributionAt = c.testRun ? started + c.weightedDelayMinutes * 60000 : Date.now() + delayUntilClockTime(c.weightedCheckAt);
-    if (distributionAt >= deadline) throw new Error("倍数检查时间超出观看时段");
+    if (c.testRun && distributionAt >= deadline) throw new Error("倍数检查时间超出观看时段");
     logger({ event: "run_start", testRun: !!c.testRun, watchOnly: !!c.watchOnly, alias: selected.alias, roomId: selected.roomId, deadline: new Date(deadline).toISOString(), distributionAt: new Date(distributionAt).toISOString() });
     // Preserve all master timers, including 5-minute and 30-minute watch rewards.
     await selected.page.evaluate(() => {
@@ -429,6 +583,12 @@ async function run(config, options = {}) {
     });
     const day = shanghaiDay();
     const failures = [];
+    const watchMonitor = getWatchDiagnostics(selected.page);
+    watchMonitor.roomId = selected.roomId;
+    await watchMonitor.check(selected.roomId, logger, { force: true, phase: "start" });
+    // The video reward is auxiliary: it runs in a background tab and has no
+    // daily journal or de-duplication record of its own.
+    let videoWatch = Promise.resolve();
     const step = async (name, action) => {
       logger({ event: "step_started", step: name });
       try {
@@ -445,6 +605,9 @@ async function run(config, options = {}) {
       await step("sign", () => clickSign(selected.page, logger));
       await step("renew", () => renewBadges(selected.page, selected.roomId, logger));
       await step("barrage", () => sendBarrage(selected.page, c.message, logger));
+      // Start the auxiliary video only after the live business actions finish.
+      // Its failure is intentionally ignored and never changes the main result.
+      videoWatch = watchVideoReward(context, selected.page).catch(() => null);
       logger({ event: "watch_started" });
       await waitUntil(distributionAt, selected.page, logger);
       if (failures.includes("renew")) {
@@ -455,7 +618,13 @@ async function run(config, options = {}) {
       }
     }
     if (c.watchOnly) logger({ event: "watch_started" });
-    await waitUntil(deadline, selected.page, logger);
+    await finishWatching({ watchOnly: c.watchOnly, deadline, page: selected.page, step, logger });
+    const finalWatchTasks = await watchMonitor.check(selected.roomId, logger, { force: true, phase: "before_exit" });
+    if (!c.testRun && c.stayMinutes >= 30) {
+      const error = watchTaskFailure(finalWatchTasks);
+      if (error) { failures.push("watch30"); logger({ event: "step_error", step: "watch30", error }); }
+      else logger({ event: "step_completed", step: "watch30" });
+    }
     const notices = await selected.page.evaluate(() => [...new Set(window.__dailyNotices || [])]);
     logger({ event: "master_notices", notices });
     logger({ event: "stay_complete", roomId: selected.roomId, elapsedSeconds: Math.round((Date.now() - started) / 1000), failures });
@@ -465,7 +634,9 @@ async function run(config, options = {}) {
     logger({ event: "run_error", error: error.stack || error.message }); throw error;
   } finally {
     try { if (context && c.closeAfter) { await context.close(); logger({ event: "browser_closed" }); } }
-    finally { if (locked) fs.unlinkSync(lockPath); }
+    finally {
+      if (releaseLock) { await releaseLock(); logger({ event: "run_lock_released" }); }
+    }
   }
 }
 
@@ -474,4 +645,4 @@ if (require.main === module) {
   Promise.resolve().then(() => run(JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")))).catch(error => { console.error(error.message); process.exitCode = 1; });
 }
 
-module.exports = { DEFAULT_CONFIG, normalizeConfig, parseRoomInfo, detectIntimacyMultiplier, allocateSticks, delayUntilClockTime, shanghaiDay, shanghaiDateTime, formatChineseLog, parseGiftBalance, resolveFansBadgeFrameUrl, waitForFansBadgeFrameUrl, onceAction, run, readRoomMultiplier, selectFirstLive };
+module.exports = { DEFAULT_CONFIG, VIDEO_WATCH_SECONDS, VIDEO_AUXILIARY_MAX_SECONDS, normalizeConfig, parseRoomInfo, detectIntimacyMultiplier, allocateSticks, delayUntilClockTime, shanghaiDay, shanghaiDateTime, formatChineseLog, parseGiftBalance, distributeWeighted, resolveFansBadgeFrameUrl, waitForFansBadgeFrameUrl, onceAction, finishWatching, watchVideoReward, run, readRoomMultiplier, selectFirstLive, openRoom };

@@ -5,20 +5,21 @@ const os = require("node:os");
 const path = require("node:path");
 const { normalizeConfig, parseRoomInfo, detectIntimacyMultiplier, allocateSticks, delayUntilClockTime, shanghaiDay, formatChineseLog, parseGiftBalance, resolveFansBadgeFrameUrl, onceAction } = require("../automation/daily-live-task.cjs");
 
-test("confirmed config keeps two distinct gifting phases and full 40-minute stay", () => {
+test("confirmed config keeps two distinct gifting phases and a 20:45 finish", () => {
   const c = normalizeConfig({});
-  assert.equal(c.schedule, "00:30"); assert.equal(c.weightedCheckAt, "00:40");
-  assert.equal(c.basePerRoom, 1); assert.equal(c.stayMinutes, 40);
+  assert.equal(c.schedule, "20:00"); assert.equal(c.weightedCheckAt, "20:45");
+  assert.equal(c.basePerRoom, 1); assert.equal(c.stayMinutes, 45);
+  assert.equal(normalizeConfig(JSON.parse(fs.readFileSync(path.join(__dirname, "../automation/config.json"), "utf8"))).stayMinutes, 45);
   assert.throws(() => normalizeConfig({ roomIds: ["6657", "invalid"] }));
   assert.throws(() => normalizeConfig({ basePerRoom: 0 }));
-  assert.throws(() => normalizeConfig({ testRun: true, weightedDelayMinutes: 40 }));
+  assert.throws(() => normalizeConfig({ testRun: true, weightedDelayMinutes: 60 }));
   assert.throws(() => normalizeConfig({ watchOnly: true }));
   assert.equal(normalizeConfig({ testRun: true, watchOnly: true, weightedDelayMinutes: 10 }).watchOnly, true);
 });
 
 test("clock calculations use Shanghai time regardless of host time zone", () => {
-  assert.equal(delayUntilClockTime("00:40", new Date("2026-11-18T16:30:00Z")), 600000);
-  assert.equal(delayUntilClockTime("00:40", new Date("2026-11-18T16:45:00Z")), 0);
+  assert.equal(delayUntilClockTime("20:45", new Date("2026-11-18T12:35:00Z")), 600000);
+  assert.equal(delayUntilClockTime("20:45", new Date("2026-11-18T12:50:00Z")), 0);
   assert.equal(shanghaiDay(new Date("2026-11-18T23:59:59Z")), "2026-11-19");
 });
 
@@ -53,9 +54,11 @@ test("fans badge iframe URL waits for navigation and accepts relative src", () =
   assert.throws(() => resolveFansBadgeFrameUrl({ frameUrl: "https://www.douyu.com/pages/vibe-lab-fansbadgejobchange", src: "about:blank", baseUrl: "https://www.douyu.com/6657" }), /URL 尚未就绪/);
 });
 
-test("remaining pool goes wholly to boosted rooms, or equally without boosts", () => {
+test("remaining pool includes every room in proportion to its multiplier", () => {
   const rooms = [1, 1, 1, 2].map((multiplier, i) => ({ roomId: String(i + 1), multiplier }));
-  assert.deepEqual(allocateSticks(79, rooms), [{ roomId: "4", multiplier: 2, amount: 79 }]);
+  assert.deepEqual(allocateSticks(79, rooms).map(r => r.amount), [16, 16, 16, 31]);
+  assert.deepEqual(allocateSticks(120, [2, 2, 1, 1].map((multiplier, i) => ({ roomId: String(i + 1), multiplier }))).map(r => r.amount), [40, 40, 20, 20]);
+  assert.deepEqual(allocateSticks(117, [1, 2, 1, 2].map((multiplier, i) => ({ roomId: String(i + 1), multiplier }))).map(r => r.amount), [20, 39, 19, 39]);
   assert.deepEqual(allocateSticks(79, rooms.map(r => ({ ...r, multiplier: 1 }))).map(r => r.amount), [20, 20, 20, 19]);
   assert.deepEqual(allocateSticks(10, [{ roomId: "1", multiplier: 2 }, { roomId: "2", multiplier: 3 }]).map(r => r.amount), [4, 6]);
   assert.throws(() => allocateSticks(4, [{ roomId: "1", multiplier: null }]));
@@ -66,7 +69,9 @@ test("allocation conserves every integer budget", () => {
   for (let n = 0; n <= 250; n++) {
     const plan = allocateSticks(n, [{ roomId: "1", multiplier: 1 }, { roomId: "2", multiplier: 1.5 }, { roomId: "3", multiplier: 3 }]);
     assert.equal(plan.reduce((s, r) => s + r.amount, 0), n);
-    assert.ok(plan.every(r => r.roomId !== "1" && Number.isSafeInteger(r.amount) && r.amount >= 0));
+    assert.deepEqual(plan.map(r => r.roomId), ["1", "2", "3"]);
+    assert.ok(plan.every(r => Number.isSafeInteger(r.amount) && r.amount >= 0));
+    for (const item of plan) assert.ok(Math.abs(item.amount - n * item.multiplier / 5.5) < 1);
   }
 });
 
