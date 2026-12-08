@@ -6,6 +6,7 @@
   "weightedCheckAt": "20:45",
   "stayMinutes": 45,
   "browser": "chrome",
+  "videoUrl": "https://v.douyu.com/show/2Bj8vGANJ3rMObnd",
   "closeAfter": true,
   "userDataDir": "./automation/chrome-profile",
   "logDir": "./automation/logs"

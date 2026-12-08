@@ -13,9 +13,9 @@ const DEFAULT_CONFIG = {
   basePerRoom: 1, stayMinutes: 45, browser: "chrome", closeAfter: true,
   userDataDir: "./automation/chrome-profile", logDir: "./automation/logs",
   stateDir: "./automation/state",
+  videoUrl: "https://v.douyu.com/show/2Bj8vGANJ3rMObnd",
 };
-// The reward threshold is 10 minutes. Keep a two-minute margin so the
-// service has time to register the accumulated playback.
+// Keep the video tab separate from the live room and stop it before gift distribution.
 const VIDEO_WATCH_SECONDS = 25 * 60;
 const VIDEO_AUXILIARY_MAX_SECONDS = 35 * 60;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -133,6 +133,7 @@ function normalizeConfig(input) {
   }
   if (config.basePerRoom !== 1) throw new Error("当前授权续牌数量为每个粉丝牌 1 根");
   if (!String(config.message || "").trim()) throw new Error("message 不能为空");
+  if (!/^https:\/\/v\.douyu\.com\/show\/[A-Za-z0-9]+\/?$/.test(config.videoUrl)) throw new Error("videoUrl 必须是斗鱼视频详情页链接");
   if (config.testRun && (!Number.isSafeInteger(config.weightedDelayMinutes) || config.weightedDelayMinutes < 1 || config.weightedDelayMinutes >= config.stayMinutes)) throw new Error("测试倍数检查时间必须在停留时间内");
   if (config.watchOnly && !config.testRun) throw new Error("watchOnly 仅用于补充观看测试");
   return config;
@@ -442,19 +443,22 @@ async function waitUntil(target, page, logger) {
   }
 }
 
-async function watchVideoReward(context, livePage, { wait = sleep, watchSeconds = VIDEO_WATCH_SECONDS } = {}) {
+async function watchVideoReward(context, livePage, { wait = sleep, watchSeconds = VIDEO_WATCH_SECONDS, videoUrl = DEFAULT_CONFIG.videoUrl } = {}) {
   const page = await context.newPage();
   try {
     await livePage.bringToFront();
-    await page.goto("https://v.douyu.com/", { waitUntil: "domcontentloaded", timeout: 45000 });
-    await page.locator('a[href*="/show/"]').first().waitFor({ state: "attached", timeout: 15000 });
-    const links = await page.locator('a[href*="/show/"]').evaluateAll(anchors => [...new Set(anchors.map(a => a.href).filter(Boolean))].slice(0, 20));
-    if (!links.length) throw new Error("斗鱼视频首页没有可播放的视频");
+    const links = [videoUrl];
     let watchedSeconds = 0;
     const visited = new Set();
     const auxiliaryDeadline = Date.now() + VIDEO_AUXILIARY_MAX_SECONDS * 1000;
-    for (const url of links) {
-      if (watchedSeconds >= watchSeconds || Date.now() >= auxiliaryDeadline) break;
+    while (watchedSeconds < watchSeconds && Date.now() < auxiliaryDeadline) {
+      if (!links.length) {
+        await page.goto("https://v.douyu.com/", { waitUntil: "domcontentloaded", timeout: 45000 });
+        await page.locator('a[href*="/show/"]').first().waitFor({ state: "attached", timeout: 15000 });
+        links.push(...await page.locator('a[href*="/show/"]').evaluateAll(anchors => [...new Set(anchors.map(a => a.href).filter(Boolean))].slice(0, 20)));
+        if (!links.some(url => !visited.has(url))) break;
+      }
+      const url = links.shift();
       if (visited.has(url)) continue;
       visited.add(url);
       try {
@@ -607,7 +611,7 @@ async function run(config, options = {}) {
       await step("barrage", () => sendBarrage(selected.page, c.message, logger));
       // Start the auxiliary video only after the live business actions finish.
       // Its failure is intentionally ignored and never changes the main result.
-      videoWatch = watchVideoReward(context, selected.page).catch(() => null);
+      videoWatch = watchVideoReward(context, selected.page, { videoUrl: c.videoUrl }).catch(() => null);
       logger({ event: "watch_started" });
       await waitUntil(distributionAt, selected.page, logger);
       if (failures.includes("renew")) {

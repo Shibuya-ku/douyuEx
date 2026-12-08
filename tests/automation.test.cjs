@@ -9,7 +9,9 @@ test("confirmed config keeps two distinct gifting phases and a 20:45 finish", ()
   const c = normalizeConfig({});
   assert.equal(c.schedule, "20:00"); assert.equal(c.weightedCheckAt, "20:45");
   assert.equal(c.basePerRoom, 1); assert.equal(c.stayMinutes, 45);
+  assert.equal(c.videoUrl, "https://v.douyu.com/show/2Bj8vGANJ3rMObnd");
   assert.equal(normalizeConfig(JSON.parse(fs.readFileSync(path.join(__dirname, "../automation/config.json"), "utf8"))).stayMinutes, 45);
+  assert.throws(() => normalizeConfig({ videoUrl: "https://example.com/show/2Bj8vGANJ3rMObnd" }));
   assert.throws(() => normalizeConfig({ roomIds: ["6657", "invalid"] }));
   assert.throws(() => normalizeConfig({ basePerRoom: 0 }));
   assert.throws(() => normalizeConfig({ testRun: true, weightedDelayMinutes: 60 }));
